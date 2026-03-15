@@ -612,3 +612,454 @@ class TestCLI:
         code, out = self._run("divergences")
         assert code == 0
         assert "No divergences" in out or "equivalent" in out.lower()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SUITE DB TESTS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestSuiteDb:
+    def test_create_suite(self):
+        from shadowgate import db
+        sid = db.create_suite("my-suite", "A test suite")
+        assert isinstance(sid, int)
+        suite = db.get_suite_by_name("my-suite")
+        assert suite is not None
+        assert suite["name"] == "my-suite"
+        assert suite["description"] == "A test suite"
+
+    def test_create_suite_without_description(self):
+        from shadowgate import db
+        db.create_suite("bare-suite")
+        suite = db.get_suite_by_name("bare-suite")
+        assert suite is not None
+        assert suite["description"] is None
+
+    def test_get_suite_missing(self):
+        from shadowgate import db
+        assert db.get_suite_by_name("nonexistent") is None
+
+    def test_list_suites(self):
+        from shadowgate import db
+        db.create_suite("alpha")
+        db.create_suite("beta")
+        suites = db.list_suites()
+        names = {s["name"] for s in suites}
+        assert {"alpha", "beta"}.issubset(names)
+
+    def test_delete_suite(self):
+        from shadowgate import db
+        db.create_suite("to-delete")
+        found = db.delete_suite("to-delete")
+        assert found is True
+        assert db.get_suite_by_name("to-delete") is None
+
+    def test_delete_suite_missing(self):
+        from shadowgate import db
+        found = db.delete_suite("ghost-suite")
+        assert found is False
+
+    def test_add_test_case(self):
+        from shadowgate import db
+        db.create_suite("case-suite")
+        messages = [{"role": "user", "content": "Hello, world"}]
+        cid = db.add_test_case("case-suite", "greet", messages)
+        assert isinstance(cid, int)
+        suite = db.get_suite_by_name("case-suite")
+        cases = db.get_suite_cases(suite["id"])
+        assert len(cases) == 1
+        assert cases[0]["name"] == "greet"
+
+    def test_add_test_case_with_assertions(self):
+        import json as _json
+        from shadowgate import db
+        db.create_suite("assert-suite")
+        messages = [{"role": "user", "content": "Say hello"}]
+        assertions = [
+            {"type": "must_contain", "value": "hello"},
+            {"type": "must_not_contain", "value": "error"},
+        ]
+        db.add_test_case("assert-suite", "hello-case", messages, assertions)
+        suite = db.get_suite_by_name("assert-suite")
+        cases = db.get_suite_cases(suite["id"])
+        stored = _json.loads(cases[0]["assertions_json"])
+        assert len(stored) == 2
+        assert stored[0]["type"] == "must_contain"
+
+    def test_add_case_to_missing_suite(self):
+        from shadowgate import db
+        import pytest
+        with pytest.raises(ValueError):
+            db.add_test_case("ghost", "case", [{"role": "user", "content": "hi"}])
+
+    def test_delete_test_case(self):
+        from shadowgate import db
+        db.create_suite("del-case-suite")
+        db.add_test_case("del-case-suite", "remove-me", [{"role": "user", "content": "hi"}])
+        found = db.delete_test_case("del-case-suite", "remove-me")
+        assert found is True
+        suite = db.get_suite_by_name("del-case-suite")
+        assert len(db.get_suite_cases(suite["id"])) == 0
+
+    def test_export_suite(self):
+        import json as _json
+        from shadowgate import db
+        db.create_suite("export-suite", "for export")
+        db.add_test_case("export-suite", "c1",
+                         [{"role": "user", "content": "ping"}],
+                         [{"type": "must_contain", "value": "pong"}])
+        data = db.export_suite("export-suite")
+        assert data is not None
+        assert data["name"] == "export-suite"
+        assert len(data["cases"]) == 1
+        assert data["cases"][0]["name"] == "c1"
+
+    def test_import_suite(self):
+        from shadowgate import db
+        data = {
+            "name": "imported-suite",
+            "description": "imported",
+            "cases": [
+                {"name": "case-a", "messages": [{"role": "user", "content": "hi"}], "assertions": []},
+                {"name": "case-b", "messages": [{"role": "user", "content": "bye"}], "assertions": []},
+            ]
+        }
+        name, count = db.import_suite(data)
+        assert name == "imported-suite"
+        assert count == 2
+        suite = db.get_suite_by_name("imported-suite")
+        assert suite is not None
+
+    def test_suite_run_lifecycle(self):
+        from shadowgate import db
+        db.create_suite("run-suite")
+        suite = db.get_suite_by_name("run-suite")
+        run_id = db.create_suite_run(suite["id"], "gpt-4o", "gpt-4o-mini")
+        db.finalize_suite_run(run_id, 3, 2, 1, 0.92, "failed")
+        runs = db.get_suite_runs("run-suite")
+        assert len(runs) == 1
+        r = runs[0]
+        assert r["total"] == 3
+        assert r["passed"] == 2
+        assert r["failed"] == 1
+        assert abs(r["similarity_avg"] - 0.92) < 0.001
+        assert r["status"] == "failed"
+
+    def test_suite_results_stored(self):
+        import json as _json
+        from shadowgate import db
+        db.create_suite("results-suite")
+        suite = db.get_suite_by_name("results-suite")
+        cid = db.add_test_case("results-suite", "tc1", [{"role": "user", "content": "hi"}])
+        run_id = db.create_suite_run(suite["id"], "gpt-4o")
+        db.record_suite_result(
+            run_id=run_id, case_id=cid, case_name="tc1",
+            passed=1, similarity=0.95, diverged=0,
+            cur_response='{"choices":[{"message":{"content":"hi"}}]}',
+            shd_response=None,
+            assertions_passed=["must_contain: 'hi'"],
+            assertions_failed=[],
+            error=None,
+        )
+        results = db.get_run_results(run_id)
+        assert len(results) == 1
+        assert results[0]["passed"] == 1
+        assert _json.loads(results[0]["assertions_passed_json"]) == ["must_contain: 'hi'"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# ASSERTION ENGINE TESTS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestAssertionEngine:
+    def _resp(self, content="hello world", tools=None, finish="stop"):
+        import json as _json
+        msg = {"content": content, "tool_calls": None}
+        if tools:
+            msg["tool_calls"] = [
+                {"function": {"name": t, "arguments": "{}"}} for t in tools
+            ]
+        return _json.dumps({
+            "choices": [{"message": msg, "finish_reason": finish}]
+        })
+
+    def test_must_contain_pass(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "must_contain", "value": "hello"}],
+            self._resp("hello world")
+        )
+        assert len(passed) == 1
+        assert len(failed) == 0
+
+    def test_must_contain_fail(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "must_contain", "value": "goodbye"}],
+            self._resp("hello world")
+        )
+        assert len(failed) == 1
+        assert "must_contain" in failed[0]
+
+    def test_must_not_contain_pass(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "must_not_contain", "value": "error"}],
+            self._resp("all good here")
+        )
+        assert len(passed) == 1
+        assert len(failed) == 0
+
+    def test_must_not_contain_fail(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "must_not_contain", "value": "error"}],
+            self._resp("there was an error processing your request")
+        )
+        assert len(failed) == 1
+
+    def test_must_use_tool_pass(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "must_use_tool", "value": "search"}],
+            self._resp(tools=["search"])
+        )
+        assert len(passed) == 1
+        assert len(failed) == 0
+
+    def test_must_use_tool_fail(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "must_use_tool", "value": "search"}],
+            self._resp()
+        )
+        assert len(failed) == 1
+
+    def test_must_not_use_tool_pass(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "must_not_use_tool", "value": "delete"}],
+            self._resp(tools=["search"])
+        )
+        assert len(passed) == 1
+
+    def test_must_not_use_tool_fail(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "must_not_use_tool", "value": "delete"}],
+            self._resp(tools=["delete"])
+        )
+        assert len(failed) == 1
+
+    def test_similarity_above_pass(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "similarity_above", "value": 0.8}],
+            self._resp(),
+            similarity=0.95
+        )
+        assert len(passed) == 1
+
+    def test_similarity_above_fail(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "similarity_above", "value": 0.9}],
+            self._resp(),
+            similarity=0.75
+        )
+        assert len(failed) == 1
+
+    def test_similarity_skipped_without_shadow(self):
+        from shadowgate.suites import run_assertions
+        # similarity=None means no shadow, should not fail
+        passed, failed = run_assertions(
+            [{"type": "similarity_above", "value": 0.9}],
+            self._resp(),
+            similarity=None
+        )
+        assert len(failed) == 0
+        assert "skipped" in passed[0].lower()
+
+    def test_unknown_assertion_type(self):
+        from shadowgate.suites import run_assertions
+        passed, failed = run_assertions(
+            [{"type": "does_not_exist", "value": "x"}],
+            self._resp()
+        )
+        assert len(failed) == 1
+        assert "unknown" in failed[0].lower()
+
+    def test_multiple_assertions(self):
+        from shadowgate.suites import run_assertions
+        assertions = [
+            {"type": "must_contain", "value": "hello"},
+            {"type": "must_not_contain", "value": "error"},
+            {"type": "must_contain", "value": "goodbye"},  # will fail
+        ]
+        passed, failed = run_assertions(assertions, self._resp("hello world"))
+        assert len(passed) == 2
+        assert len(failed) == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DRY-RUN SUITE RUNNER TESTS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestSuiteRunner:
+    def test_dry_run_suite_passes(self):
+        from shadowgate import db
+        from shadowgate.suites import run_suite
+        db.create_suite("dr-suite")
+        db.add_test_case("dr-suite", "greet",
+                         [{"role": "user", "content": "hello"}])
+        result = run_suite("dr-suite", dry_run=True)
+        assert result["total"] == 1
+        assert result["passed"] == 1
+        assert result["status"] == "passed"
+
+    def test_dry_run_with_must_contain_pass(self):
+        from shadowgate import db
+        from shadowgate.suites import run_suite
+        db.create_suite("dr-assert-suite")
+        db.add_test_case(
+            "dr-assert-suite", "check",
+            [{"role": "user", "content": "hello"}],
+            [{"type": "must_contain", "value": "dry-run"}]  # dry-run returns "dry-run response"
+        )
+        result = run_suite("dr-assert-suite", dry_run=True)
+        assert result["passed"] == 1
+
+    def test_dry_run_with_must_contain_fail(self):
+        from shadowgate import db
+        from shadowgate.suites import run_suite
+        db.create_suite("dr-fail-suite")
+        db.add_test_case(
+            "dr-fail-suite", "check",
+            [{"role": "user", "content": "hello"}],
+            [{"type": "must_contain", "value": "this-will-not-match"}]
+        )
+        result = run_suite("dr-fail-suite", dry_run=True)
+        assert result["failed"] == 1
+        assert result["status"] == "failed"
+
+    def test_run_missing_suite(self):
+        from shadowgate.suites import run_suite
+        import pytest
+        with pytest.raises(ValueError, match="not found"):
+            run_suite("ghost-suite", dry_run=True)
+
+    def test_run_empty_suite(self):
+        from shadowgate import db
+        from shadowgate.suites import run_suite
+        import pytest
+        db.create_suite("empty-suite")
+        with pytest.raises(ValueError, match="no test cases"):
+            run_suite("empty-suite", dry_run=True)
+
+    def test_run_stores_results(self):
+        from shadowgate import db
+        from shadowgate.suites import run_suite
+        db.create_suite("stored-suite")
+        db.add_test_case("stored-suite", "c1", [{"role": "user", "content": "hi"}])
+        result = run_suite("stored-suite", dry_run=True)
+        runs = db.get_suite_runs("stored-suite")
+        assert len(runs) == 1
+        results = db.get_run_results(runs[0]["id"])
+        assert len(results) == 1
+        assert results[0]["case_name"] == "c1"
+
+    def test_multiple_cases_dry_run(self):
+        from shadowgate import db
+        from shadowgate.suites import run_suite
+        db.create_suite("multi-suite")
+        for i in range(5):
+            db.add_test_case(f"multi-suite", f"case-{i}",
+                             [{"role": "user", "content": f"test {i}"}])
+        result = run_suite("multi-suite", dry_run=True)
+        assert result["total"] == 5
+        assert result["passed"] == 5
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SUITE DASHBOARD API TESTS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestSuiteDashboardAPI:
+    def test_suites_api_empty(self):
+        from shadowgate.dashboard import dashboard_app
+        client = TestClient(dashboard_app)
+        r = client.get("/api/suites")
+        assert r.status_code == 200
+        assert r.json() == []
+
+    def test_suites_api_with_data(self):
+        from shadowgate import db
+        from shadowgate.dashboard import dashboard_app
+        db.create_suite("api-suite")
+        client = TestClient(dashboard_app)
+        r = client.get("/api/suites")
+        assert r.status_code == 200
+        data = r.json()
+        assert any(s["name"] == "api-suite" for s in data)
+
+    def test_suite_runs_api(self):
+        from shadowgate import db
+        from shadowgate.suites import run_suite
+        from shadowgate.dashboard import dashboard_app
+        db.create_suite("run-api-suite")
+        db.add_test_case("run-api-suite", "c1", [{"role": "user", "content": "hi"}])
+        run_suite("run-api-suite", dry_run=True)
+        client = TestClient(dashboard_app)
+        r = client.get("/api/suites/run-api-suite/runs")
+        assert r.status_code == 200
+        data = r.json()
+        assert len(data) == 1
+        assert data[0]["status"] == "passed"
+
+    def test_suite_results_api(self):
+        from shadowgate import db
+        from shadowgate.suites import run_suite
+        from shadowgate.dashboard import dashboard_app
+        db.create_suite("results-api-suite")
+        db.add_test_case("results-api-suite", "c1", [{"role": "user", "content": "hi"}])
+        result = run_suite("results-api-suite", dry_run=True)
+        run_id = result["run_id"]
+        client = TestClient(dashboard_app)
+        r = client.get(f"/api/suites/results-api-suite/runs/{run_id}/results")
+        assert r.status_code == 200
+        data = r.json()
+        assert len(data) == 1
+        assert data[0]["case_name"] == "c1"
+
+    def test_suite_export_api(self):
+        from shadowgate import db
+        from shadowgate.dashboard import dashboard_app
+        db.create_suite("export-api-suite")
+        db.add_test_case("export-api-suite", "c1", [{"role": "user", "content": "hi"}])
+        client = TestClient(dashboard_app)
+        r = client.get("/api/suites/export-api-suite/export")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["name"] == "export-api-suite"
+        assert len(data["cases"]) == 1
+
+    def test_suite_export_missing(self):
+        from shadowgate.dashboard import dashboard_app
+        client = TestClient(dashboard_app)
+        r = client.get("/api/suites/ghost-suite/export")
+        assert r.status_code == 404
+
+    def test_suites_page_renders(self):
+        from shadowgate.dashboard import dashboard_app
+        client = TestClient(dashboard_app)
+        r = client.get("/suites")
+        assert r.status_code == 200
+        assert "shadowgate" in r.text
+        assert "suites" in r.text.lower()
+
+    def test_suite_detail_page_renders(self):
+        from shadowgate.dashboard import dashboard_app
+        client = TestClient(dashboard_app)
+        r = client.get("/suites/my-suite")
+        assert r.status_code == 200
+        assert "shadowgate" in r.text

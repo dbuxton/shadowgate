@@ -95,6 +95,10 @@ _HTML = """<!DOCTYPE html>
     <span class="badge" style="background:#18181d; color:var(--muted);" id="cur-badge">CURRENT: —</span>
   </div>
 </header>
+<div style="display:flex;gap:0;padding:0 32px;border-bottom:1px solid var(--border);background:var(--bg);">
+  <a href="/" style="padding:10px 16px;font-size:13px;color:var(--text);border-bottom:2px solid var(--accent);margin-bottom:-1px;text-decoration:none;">Overview</a>
+  <a href="/suites" style="padding:10px 16px;font-size:13px;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px;text-decoration:none;">Test Suites</a>
+</div>
 
 <div class="main">
   <p class="refresh" id="refresh-time">Loading...</p>
@@ -331,3 +335,231 @@ def dash_promote():
     except ValueError as exc:
         from fastapi import HTTPException
         raise HTTPException(400, detail=str(exc))
+
+
+# ── Suite API routes ──────────────────────────────────────────────────────────
+
+@dashboard_app.get("/api/suites")
+def dash_suites_list():
+    return _db.list_suites()
+
+
+@dashboard_app.get("/api/suites/{name}/runs")
+def dash_suite_runs(name: str, limit: int = 10):
+    return _db.get_suite_runs(name, limit)
+
+
+@dashboard_app.get("/api/suites/{name}/runs/{run_id}/results")
+def dash_suite_results(name: str, run_id: int):
+    return _db.get_run_results(run_id)
+
+
+@dashboard_app.get("/api/suites/{name}/export")
+def dash_suite_export(name: str):
+    data = _db.export_suite(name)
+    if not data:
+        from fastapi import HTTPException
+        raise HTTPException(404, detail=f"Suite '{name}' not found")
+    return data
+
+
+# ── Suite HTML page ───────────────────────────────────────────────────────────
+
+_SUITES_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>shadowgate · suites</title>
+<style>
+  :root {
+    --bg: #0a0a0b; --surface: #111114; --surface2: #18181d; --border: #252530;
+    --text: #e8e8f0; --muted: #6b6b80; --accent: #7c6af7;
+    --green: #22c55e; --red: #ef4444; --yellow: #eab308; --blue: #3b82f6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Inter', system-ui, sans-serif;
+         font-size: 14px; line-height: 1.5; }
+  header { border-bottom: 1px solid var(--border); padding: 16px 32px;
+           display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 18px; font-weight: 600; }
+  header .subtitle { color: var(--muted); font-size: 12px; }
+  .badge { background: var(--accent); color: #fff; font-size: 10px; padding: 2px 8px;
+           border-radius: 999px; font-weight: 600; }
+  .tabs { display: flex; gap: 4px; padding: 0 32px; border-bottom: 1px solid var(--border); }
+  .tab  { padding: 10px 16px; font-size: 13px; color: var(--muted); cursor: pointer;
+           border-bottom: 2px solid transparent; margin-bottom: -1px; text-decoration: none; }
+  .tab.active { color: var(--text); border-color: var(--accent); }
+  .tab:hover { color: var(--text); }
+  .main { padding: 28px 32px; max-width: 1200px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted);
+       padding: 8px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+  td { padding: 12px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:hover td { background: var(--surface2); }
+  .pill { display: inline-block; font-size: 10px; padding: 2px 8px;
+          border-radius: 999px; font-weight: 600; }
+  .pill-green { background: rgba(34,197,94,.15); color: var(--green); }
+  .pill-red   { background: rgba(239,68,68,.15);  color: var(--red); }
+  .pill-gray  { background: rgba(107,107,128,.15); color: var(--muted); }
+  .code { font-family: monospace; font-size: 12px; color: var(--muted); }
+  .empty { text-align: center; padding: 60px; color: var(--muted); }
+  .section-title { font-size: 13px; font-weight: 600; color: var(--muted);
+                   text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 14px; }
+  .detail-header { margin-bottom: 24px; }
+  .detail-header h2 { font-size: 22px; font-weight: 700; }
+  .detail-header p  { color: var(--muted); margin-top: 4px; font-size: 13px; }
+  .run-card { background: var(--surface); border: 1px solid var(--border);
+              border-radius: 8px; padding: 16px 20px; margin-bottom: 12px; }
+  .run-card .run-meta { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
+  .run-card .run-id  { font-weight: 600; font-size: 15px; }
+  .run-card .run-info { font-size: 12px; color: var(--muted); }
+  .result-row { padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .result-row:last-child { border-bottom: none; }
+  .assertion { font-size: 11px; padding: 2px 0; color: var(--muted); }
+  .assertion.fail { color: var(--red); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .breadcrumb { font-size: 12px; color: var(--muted); margin-bottom: 16px; }
+  .breadcrumb a { color: var(--muted); }
+  .breadcrumb a:hover { color: var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <span style="font-size:22px">⚔️</span>
+  <div>
+    <h1>shadowgate</h1>
+    <div class="subtitle">canary testing proxy for AI upgrades</div>
+  </div>
+  <span class="badge">SUITES</span>
+</header>
+<div style="display:flex;gap:4px;padding:0 32px;border-bottom:1px solid var(--border)">
+  <a href="/" class="tab">Overview</a>
+  <a href="/suites" class="tab active">Test Suites</a>
+</div>
+<div class="main" id="main">
+  <div class="empty">Loading...</div>
+</div>
+<script>
+const path = window.location.pathname;
+
+async function api(url) {
+  const r = await fetch(url);
+  return r.json();
+}
+
+function pill(status) {
+  if (!status || status === '—') return '<span class="pill pill-gray">—</span>';
+  if (status === 'passed') return '<span class="pill pill-green">passed</span>';
+  if (status === 'failed') return '<span class="pill pill-red">failed</span>';
+  return `<span class="pill pill-gray">${status}</span>`;
+}
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  return new Date(ts * 1000).toLocaleString();
+}
+
+function fmtSim(v) {
+  if (v == null) return '—';
+  return (v * 100).toFixed(1) + '%';
+}
+
+async function renderList() {
+  const suites = await api('/api/suites');
+  const main = document.getElementById('main');
+  if (!suites.length) {
+    main.innerHTML = '<div class="empty">No test suites yet.<br><br>Create one:<br><code>shadowgate suite create my-suite</code></div>';
+    return;
+  }
+  let html = '<div class="section-title">Test Suites</div>';
+  html += '<table><thead><tr><th>Suite</th><th>Cases</th><th>Last Run</th><th>Status</th><th>Sim avg</th><th>Run ID</th></tr></thead><tbody>';
+  for (const s of suites) {
+    const runs = await api(`/api/suites/${encodeURIComponent(s.name)}/runs?limit=1`);
+    const last = runs[0] || null;
+    html += `<tr>
+      <td><a href="/suites/${encodeURIComponent(s.name)}">${s.name}</a></td>
+      <td>${s.case_count}</td>
+      <td class="code">${fmtTime(last?.ts)}</td>
+      <td>${pill(last?.status)}</td>
+      <td>${fmtSim(last?.similarity_avg)}</td>
+      <td class="code">${last ? '#' + last.id : '—'}</td>
+    </tr>`;
+  }
+  html += '</tbody></table>';
+  main.innerHTML = html;
+}
+
+async function renderSuite(name) {
+  const runs = await api(`/api/suites/${encodeURIComponent(name)}/runs?limit=20`);
+  const main = document.getElementById('main');
+  let html = `<div class="breadcrumb"><a href="/suites">← suites</a> / ${name}</div>`;
+  html += `<div class="detail-header"><h2>${name}</h2><p>${runs.length} run(s)</p></div>`;
+  if (!runs.length) {
+    html += '<div class="empty">No runs yet. Run: <code>shadowgate suite run ' + name + '</code></div>';
+    main.innerHTML = html;
+    return;
+  }
+  for (const run of runs) {
+    const results = await api(`/api/suites/${encodeURIComponent(name)}/runs/${run.id}/results`);
+    html += `<div class="run-card">
+      <div class="run-meta">
+        <span class="run-id">Run #${run.id}</span>
+        <span class="run-info">${fmtTime(run.ts)}</span>
+        <span class="run-info">${run.cur_model || '—'}</span>
+        ${pill(run.status)}
+        <span class="run-info">${run.passed}/${run.total} passed</span>
+        ${run.similarity_avg != null ? `<span class="run-info">sim avg ${fmtSim(run.similarity_avg)}</span>` : ''}
+      </div>
+      <div style="margin-top:14px">`;
+    for (const r of results) {
+      const icon = r.passed ? '✓' : '✗';
+      const style = r.passed ? 'color:var(--green)' : 'color:var(--red)';
+      const simStr = r.similarity != null ? ` <span class="run-info">sim=${fmtSim(r.similarity)}</span>` : '';
+      html += `<div class="result-row">
+        <div><span style="${style};font-weight:600">${icon}</span> ${r.case_name}${simStr}</div>`;
+      const failed = JSON.parse(r.assertions_failed_json || '[]');
+      const passed = JSON.parse(r.assertions_passed_json || '[]');
+      for (const f of failed) {
+        html += `<div class="assertion fail">  ✗ ${f}</div>`;
+      }
+      for (const p of passed) {
+        html += `<div class="assertion">  ✓ ${p}</div>`;
+      }
+      if (r.error) {
+        html += `<div class="assertion fail">  ERROR: ${r.error}</div>`;
+      }
+      html += '</div>';
+    }
+    html += '</div></div>';
+  }
+  main.innerHTML = html;
+}
+
+// Router
+const parts = path.split('/').filter(Boolean); // ['suites'] or ['suites', 'name']
+if (parts.length >= 2) {
+  renderSuite(decodeURIComponent(parts[1]));
+} else {
+  renderList();
+}
+
+// Auto-refresh every 30s
+setInterval(() => {
+  if (parts.length >= 2) renderSuite(decodeURIComponent(parts[1]));
+  else renderList();
+}, 30000);
+</script>
+</body>
+</html>"""
+
+
+@dashboard_app.get("/suites", response_class=HTMLResponse)
+async def dash_suites_page():
+    return HTMLResponse(_SUITES_HTML)
+
+
+@dashboard_app.get("/suites/{name}", response_class=HTMLResponse)
+async def dash_suite_detail_page(name: str):
+    return HTMLResponse(_SUITES_HTML)

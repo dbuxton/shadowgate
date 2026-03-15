@@ -2,10 +2,14 @@
 shadowgate database layer — SQLite via stdlib sqlite3.
 
 Tables:
-  slots       — the two deployment slots (current / shadow)
-  requests    — every proxied request + responses from both slots
-  divergences — requests where current vs shadow differed meaningfully
-  events      — audit log (deploys, promotions, rollbacks)
+  slots         — the two deployment slots (current / shadow)
+  requests      — every proxied request + responses from both slots
+  divergences   — requests where current vs shadow differed meaningfully
+  events        — audit log (deploys, promotions, rollbacks)
+  test_suites   — named collections of test cases
+  test_cases    — individual test inputs + assertions
+  suite_runs    — execution history for a suite
+  suite_results — per-case results within a run
 """
 
 import json
@@ -106,6 +110,58 @@ def init_db() -> None:
                 slot            TEXT,
                 detail          TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS test_suites (
+                id              INTEGER PRIMARY KEY,
+                name            TEXT NOT NULL UNIQUE,
+                description     TEXT,
+                created_at      INTEGER NOT NULL,
+                updated_at      INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS test_cases (
+                id              INTEGER PRIMARY KEY,
+                suite_id        INTEGER NOT NULL REFERENCES test_suites(id) ON DELETE CASCADE,
+                name            TEXT NOT NULL,
+                messages_json   TEXT NOT NULL,       -- JSON array of {role, content} messages
+                assertions_json TEXT NOT NULL DEFAULT '[]',
+                created_at      INTEGER NOT NULL,
+                UNIQUE(suite_id, name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_test_cases_suite ON test_cases(suite_id);
+
+            CREATE TABLE IF NOT EXISTS suite_runs (
+                id              INTEGER PRIMARY KEY,
+                suite_id        INTEGER NOT NULL REFERENCES test_suites(id),
+                ts              INTEGER NOT NULL,
+                cur_model       TEXT,
+                shd_model       TEXT,
+                total           INTEGER NOT NULL DEFAULT 0,
+                passed          INTEGER NOT NULL DEFAULT 0,
+                failed          INTEGER NOT NULL DEFAULT 0,
+                similarity_avg  REAL,
+                status          TEXT NOT NULL DEFAULT 'running'  -- running|passed|failed|error
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_suite_runs_suite ON suite_runs(suite_id, ts DESC);
+
+            CREATE TABLE IF NOT EXISTS suite_results (
+                id                      INTEGER PRIMARY KEY,
+                run_id                  INTEGER NOT NULL REFERENCES suite_runs(id),
+                case_id                 INTEGER NOT NULL REFERENCES test_cases(id),
+                case_name               TEXT NOT NULL,
+                passed                  INTEGER NOT NULL DEFAULT 0,
+                similarity              REAL,
+                diverged                INTEGER NOT NULL DEFAULT 0,
+                cur_response            TEXT,
+                shd_response            TEXT,
+                assertions_passed_json  TEXT NOT NULL DEFAULT '[]',
+                assertions_failed_json  TEXT NOT NULL DEFAULT '[]',
+                error                   TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_suite_results_run ON suite_results(run_id);
         """)
 
 
@@ -274,3 +330,202 @@ def get_recent_events(limit: int = 30) -> list[dict]:
             "SELECT * FROM events ORDER BY ts DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+# ── Test suite management ────────────────────────────────────────────────────
+
+def create_suite(name: str, description: Optional[str] = None) -> int:
+    """Create a new test suite. Returns its id."""
+    now = int(time.time())
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO test_suites(name, description, created_at, updated_at) VALUES(?,?,?,?)",
+            (name, description, now, now)
+        )
+        return cur.lastrowid
+
+
+def get_suite_by_name(name: str) -> Optional[dict]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM test_suites WHERE name=?", (name,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_suites() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT ts.*, COUNT(tc.id) as case_count,
+                   (SELECT status FROM suite_runs sr WHERE sr.suite_id=ts.id ORDER BY sr.ts DESC LIMIT 1) as last_status,
+                   (SELECT sr2.ts FROM suite_runs sr2 WHERE sr2.suite_id=ts.id ORDER BY sr2.ts DESC LIMIT 1) as last_run_ts
+            FROM test_suites ts
+            LEFT JOIN test_cases tc ON tc.suite_id=ts.id
+            GROUP BY ts.id
+            ORDER BY ts.name
+        """).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_suite(name: str) -> bool:
+    """Delete a suite and all its cases/runs. Returns True if found."""
+    suite = get_suite_by_name(name)
+    if not suite:
+        return False
+    with get_conn() as conn:
+        # Delete suite_results for runs of this suite
+        conn.execute("""
+            DELETE FROM suite_results WHERE run_id IN (
+                SELECT id FROM suite_runs WHERE suite_id=?
+            )
+        """, (suite["id"],))
+        conn.execute("DELETE FROM suite_runs WHERE suite_id=?", (suite["id"],))
+        conn.execute("DELETE FROM test_cases WHERE suite_id=?", (suite["id"],))
+        conn.execute("DELETE FROM test_suites WHERE id=?", (suite["id"],))
+    return True
+
+
+def add_test_case(suite_name: str, case_name: str,
+                  messages: list, assertions: Optional[list] = None) -> int:
+    """Add a test case to a suite. Returns case id."""
+    suite = get_suite_by_name(suite_name)
+    if not suite:
+        raise ValueError(f"Suite '{suite_name}' not found")
+    now = int(time.time())
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO test_cases(suite_id, name, messages_json, assertions_json, created_at)
+               VALUES(?,?,?,?,?)""",
+            (suite["id"], case_name, json.dumps(messages),
+             json.dumps(assertions or []), now)
+        )
+        # Update suite updated_at
+        conn.execute("UPDATE test_suites SET updated_at=? WHERE id=?", (now, suite["id"]))
+        return cur.lastrowid
+
+
+def get_suite_cases(suite_id: int) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM test_cases WHERE suite_id=? ORDER BY id", (suite_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_test_case(suite_name: str, case_name: str) -> bool:
+    suite = get_suite_by_name(suite_name)
+    if not suite:
+        return False
+    with get_conn() as conn:
+        result = conn.execute(
+            "DELETE FROM test_cases WHERE suite_id=? AND name=?",
+            (suite["id"], case_name)
+        )
+        return result.rowcount > 0
+
+
+# ── Suite runs ───────────────────────────────────────────────────────────────
+
+def create_suite_run(suite_id: int, cur_model: str,
+                     shd_model: Optional[str] = None) -> int:
+    now = int(time.time())
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO suite_runs(suite_id, ts, cur_model, shd_model, status)
+               VALUES(?,?,?,?,'running')""",
+            (suite_id, now, cur_model, shd_model)
+        )
+        return cur.lastrowid
+
+
+def finalize_suite_run(run_id: int, total: int, passed: int, failed: int,
+                       similarity_avg: Optional[float], status: str) -> None:
+    with get_conn() as conn:
+        conn.execute("""
+            UPDATE suite_runs
+            SET total=?, passed=?, failed=?, similarity_avg=?, status=?
+            WHERE id=?
+        """, (total, passed, failed, similarity_avg, status, run_id))
+
+
+def record_suite_result(
+    run_id: int, case_id: int, case_name: str, passed: int,
+    similarity: Optional[float], diverged: int,
+    cur_response: str, shd_response: Optional[str],
+    assertions_passed: list, assertions_failed: list,
+    error: Optional[str]
+) -> None:
+    with get_conn() as conn:
+        conn.execute("""
+            INSERT INTO suite_results(
+                run_id, case_id, case_name, passed, similarity, diverged,
+                cur_response, shd_response,
+                assertions_passed_json, assertions_failed_json, error
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        """, (run_id, case_id, case_name, passed, similarity, diverged,
+              cur_response, shd_response,
+              json.dumps(assertions_passed), json.dumps(assertions_failed),
+              error))
+
+
+def get_suite_runs(suite_name: str, limit: int = 10) -> list[dict]:
+    suite = get_suite_by_name(suite_name)
+    if not suite:
+        return []
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT * FROM suite_runs WHERE suite_id=? ORDER BY ts DESC LIMIT ?
+        """, (suite["id"], limit)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_run_results(run_id: int) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM suite_results WHERE run_id=? ORDER BY id", (run_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def export_suite(suite_name: str) -> Optional[dict]:
+    """Export a suite as a portable dict (for JSON export/import)."""
+    suite = get_suite_by_name(suite_name)
+    if not suite:
+        return None
+    cases = get_suite_cases(suite["id"])
+    return {
+        "name": suite["name"],
+        "description": suite.get("description"),
+        "cases": [
+            {
+                "name": c["name"],
+                "messages": json.loads(c["messages_json"]),
+                "assertions": json.loads(c.get("assertions_json") or "[]"),
+            }
+            for c in cases
+        ]
+    }
+
+
+def import_suite(data: dict, overwrite: bool = False) -> tuple[str, int]:
+    """
+    Import a suite from a dict (from export_suite).
+    Returns (suite_name, cases_imported).
+    """
+    name = data["name"]
+    description = data.get("description")
+
+    if overwrite:
+        delete_suite(name)
+
+    existing = get_suite_by_name(name)
+    if not existing:
+        create_suite(name, description)
+
+    count = 0
+    for c in data.get("cases", []):
+        try:
+            add_test_case(name, c["name"], c["messages"], c.get("assertions", []))
+            count += 1
+        except Exception:
+            pass  # skip duplicate case names
+
+    return name, count

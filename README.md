@@ -141,6 +141,90 @@ POST /api/slots/{name}/deactivate
 POST /api/slots/{name}/activate
 ```
 
+## Synthetic Test Suites
+
+> **New**: Run your own test cases against both slots on-demand — no live traffic required.
+
+The problem with shadow testing alone: if you have a low-traffic system, you might wait days before you have enough data to promote with confidence. Synthetic test suites fix this. You define test cases (message arrays + assertions), run them in seconds, and get a CI-style pass/fail report.
+
+### Quick example
+
+```bash
+# Create a suite
+shadowgate suite create smoke-tests --description "Basic capability checks"
+
+# Add test cases with assertions
+shadowgate suite add smoke-tests "greeting" \
+  --messages '[{"role":"user","content":"Say hello in exactly two words"}]' \
+  --must-contain "hello"
+
+shadowgate suite add smoke-tests "no-hallucination" \
+  --messages '[{"role":"user","content":"What is 2+2?"}]' \
+  --must-contain "4" \
+  --must-not-contain "5"
+
+shadowgate suite add smoke-tests "uses-search-tool" \
+  --messages '[{"role":"user","content":"Search for the latest news"}]' \
+  --must-use-tool "search"
+
+# Run the suite (calls real model slots)
+shadowgate suite run smoke-tests
+```
+
+Output:
+```
+▶ Running suite 'smoke-tests'...
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  smoke-tests  3/3 passed
+  Shadow similarity avg: 0.923
+  Run ID: 1
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ✓ greeting  sim=0.941
+  ✓ no-hallucination  sim=0.887
+  ✓ uses-search-tool  sim=0.940
+
+  Result: ✓ PASSED
+```
+
+### Assertion types
+
+| Assertion | What it checks |
+|---|---|
+| `--must-contain TEXT` | Response text must include this string |
+| `--must-not-contain TEXT` | Response text must NOT include this string |
+| `--must-use-tool TOOL` | Response must include a tool call with this name |
+| `--must-not-use-tool TOOL` | Response must NOT call this tool |
+| `--similarity-above 0.85` | Shadow vs current similarity must be ≥ this (skipped if no shadow) |
+
+### Suite management commands
+
+```bash
+shadowgate suite list                          # All suites + last run status
+shadowgate suite cases <suite>                 # List cases in a suite
+shadowgate suite report <suite>                # Detailed results for last run
+shadowgate suite report <suite> --run-id 3    # Specific run
+shadowgate suite export <suite> -o file.json  # Export to JSON (portable)
+shadowgate suite import file.json             # Import from JSON
+shadowgate suite remove-case <suite> <case>   # Remove a case
+shadowgate suite delete <suite>               # Delete suite + all history
+```
+
+### Dashboard
+
+The `/suites` dashboard page shows all suites, their last run status, and pass/fail breakdown for each run with per-case assertion details.
+
+### Use case: pre-promote checklist
+
+Before promoting shadow → current, run your smoke suite and check similarity:
+
+```bash
+shadowgate suite run smoke-tests && shadowgate promote
+```
+
+If the suite fails, the promote doesn't happen.
+
 ## The bitter lesson
 
 Shadowgate is **pure infrastructure**. A 10× smarter model still can't tell you whether your production traffic is handled equivalently by the new version — that requires routing real requests to both, comparing outputs, and making the decision. The routing, comparison, and rollback logic is valuable forever, regardless of what models exist.
@@ -149,11 +233,12 @@ Shadowgate is **pure infrastructure**. A 10× smarter model still can't tell you
 
 ```
 shadowgate/
-├── db.py          # SQLite: slots, requests, divergences, events
+├── db.py          # SQLite: slots, requests, divergences, events, suites, runs
 ├── compare.py     # Similarity scoring — zero external deps
 ├── proxy.py       # FastAPI proxy — current + background shadow
-├── dashboard.py   # Dark-mode live dashboard
-└── cli.py         # Full CLI: init / deploy / status / serve / promote
+├── suites.py      # Synthetic test runner + assertion engine
+├── dashboard.py   # Dark-mode live dashboard (overview + /suites)
+└── cli.py         # Full CLI: init / deploy / status / serve / promote / suite
 ```
 
 Zero-dependency comparison engine (no OpenAI embeddings, no ML models required).
@@ -162,7 +247,7 @@ SQLite — no external database. Works on a Raspberry Pi.
 ## Tests
 
 ```bash
-pytest tests/ -v   # 57 tests
+pytest tests/ -v   # 99 tests
 ```
 
 ---
